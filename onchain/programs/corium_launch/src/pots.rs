@@ -6,9 +6,11 @@
 //!
 //! - **Bounty**: a target coin graduates, on Corium or on pump.fun.
 //! - **Request**: some Corium coin entered into it graduates; the earliest
-//!   wins. To enter, a creator escrows a stake of their own coin (at least
-//!   the opener's `min_stake`); the winner's stake goes to the funders pro
-//!   rata, the others go back to their creators once the request is decided.
+//!   wins, whatever order they are marked in (`settle` refuses a winner while
+//!   another entry graduated before it). To enter, a creator escrows a stake
+//!   of their own coin (at least the opener's `min_stake`); the winner's
+//!   stake goes to the funders pro rata, the others go back to their
+//!   creators once the request is decided.
 //!
 //! On a win, `settle` pays Corium's fee and (requests) the winning coin's
 //! creator; the rest goes to the coin's **finishers**, entirely on chain.
@@ -389,6 +391,12 @@ pub fn mark_winner_ix(ctx: Context<MarkWinner>) -> Result<()> {
 /// creator (requests). The rest is the finisher share, claimed from the
 /// winning coin's stretch ledger after its hold; with no finishers there, it
 /// goes straight back to the funders.
+///
+/// A request stays open to an earlier graduate until deadline + grace
+/// (`mark_winner`), so settling it before then takes proof that there is
+/// none: the remaining accounts are every other entry of the request, each
+/// followed by its pool (see `no_earlier_graduate`). From deadline + grace
+/// on, no coin can be marked any more and the winner settles as it stands.
 pub fn settle_ix(ctx: Context<Settle>) -> Result<()> {
     let pot = &ctx.accounts.pot;
     require!(pot.status == STATUS_OPEN, LaunchError::PotClosed);
@@ -396,6 +404,9 @@ pub fn settle_ix(ctx: Context<Settle>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let open_until = pot.winner_finish_ts.checked_add(pot.grace).ok_or(LaunchError::Overflow)?;
     require!(now >= open_until, LaunchError::InGrace);
+    if pot.kind == KIND_REQUEST && now < pot.deadline.checked_add(pot.grace).ok_or(LaunchError::Overflow)? {
+        no_earlier_graduate(pot, ctx.remaining_accounts)?;
+    }
     require_keys_eq!(ctx.accounts.treasury.key(), ctx.accounts.config.treasury, LaunchError::NotTreasury);
     require_keys_eq!(ctx.accounts.creator.key(), pot.winner_creator, LaunchError::NotCreator);
 
@@ -411,7 +422,14 @@ pub fn settle_ix(ctx: Context<Settle>) -> Result<()> {
         create_ata(&a.caller, &a.treasury_token, &a.treasury.to_account_info(), &a.mint, &a.token_program, &a.system_program, &a.ata_program)?;
         transfer_checked(&a.vault, &a.mint, &a.treasury_token, &pot_ai, &a.token_program, fee, Some(seeds))?;
     }
-    // A creator whose token account can't take it (owner reassigned, frozen)
+    // The creator is paid at their associated token account and nowhere else.
+    // The address is checked before anything is read from the account: the
+    // caller picks what to pass, and any other account with data in it would
+    // read as "can't be paid" below and cost the creator their share.
+    if creator_amount > 0 {
+        require_keys_eq!(a.creator_token.key(), ata_address(a.creator.key, a.token_program.key, a.mint.key), LaunchError::BadTokenAccount);
+    }
+    // A creator whose own token account can't take it (owner reassigned, frozen)
     // would otherwise block settle forever: their share goes to the finishers.
     let creator_amount = if creator_amount > 0 && payable(&a.creator_token, &a.creator.key())? {
         create_ata(&a.caller, &a.creator_token, &a.creator.to_account_info(), &a.mint, &a.token_program, &a.system_program, &a.ata_program)?;
@@ -757,6 +775,31 @@ fn begin_return(pot: &mut Account<Pot>, returnable: u64) {
     emit!(PotReturning { pot: pot.key(), returnable });
 }
 
+/// What `settle` checks to pay a request while `mark_winner` is still open:
+/// no other entered coin graduated before the winner. `rest` is every other
+/// live entry of the request, each followed by its pool, the entries in
+/// ascending address order, so none is given twice; `pot.entries` counts the
+/// live entries, so none can be left out. An equal finish time keeps the
+/// winner, as in `mark_winner`.
+fn no_earlier_graduate(pot: &Account<Pot>, rest: &[AccountInfo]) -> Result<()> {
+    let others = (pot.entries as usize).checked_sub(1).ok_or(LaunchError::EntriesMissing)?;
+    require!(rest.len() == others * 2, LaunchError::EntriesMissing);
+    let mut last = Pubkey::default();
+    for pair in rest.chunks_exact(2) {
+        let (entry, pool) = (&pair[0], &pair[1]);
+        require!(entry.key() > last, LaunchError::EntriesMissing);
+        last = entry.key();
+        // Only `enter` creates this program's Entry accounts, one per pool.
+        require_keys_eq!(*entry.owner, crate::ID, LaunchError::NotEntered);
+        let e = Entry::try_deserialize(&mut &entry.try_borrow_data()?[..])?;
+        require!(e.pot == pot.key() && !e.rejected && e.pool != pot.winner_pool, LaunchError::NotEntered);
+        require_keys_eq!(e.pool, pool.key(), LaunchError::BadPool);
+        let finished = read_pool(pool)?.finished;
+        require!(finished == 0 || finished >= pot.winner_finish_ts, LaunchError::EarlierGraduate);
+    }
+    Ok(())
+}
+
 /// Freeze the ledger at the curve's completion (first call wins).
 fn finish(s: &mut Stretch, at: i64) {
     if s.finished_at == 0 {
@@ -870,10 +913,14 @@ fn read_curve(pool: &UncheckedAccount, dbc_config: Option<&UncheckedAccount>, mi
     })
 }
 
+/// `owner`'s associated token account for `mint`.
+fn ata_address(owner: &Pubkey, token_program: &Pubkey, mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[owner.as_ref(), token_program.as_ref(), mint.as_ref()], &ATA_PROGRAM).0
+}
+
 /// `wallet`'s balance of `mint` in its associated token account; 0 before it exists.
 fn token_balance(acc: &UncheckedAccount, wallet: &Pubkey, mint: &Pubkey, token_program: &Pubkey) -> Result<u64> {
-    let expected = Pubkey::find_program_address(&[wallet.as_ref(), token_program.as_ref(), mint.as_ref()], &ATA_PROGRAM).0;
-    require_keys_eq!(acc.key(), expected, LaunchError::BadTokenAccount);
+    require_keys_eq!(acc.key(), ata_address(wallet, token_program, mint), LaunchError::BadTokenAccount);
     if acc.data_is_empty() {
         return Ok(0);
     }
@@ -902,7 +949,7 @@ struct PoolView {
     finished: i64,
 }
 
-fn read_pool(pool: &UncheckedAccount) -> Result<PoolView> {
+fn read_pool(pool: &AccountInfo) -> Result<PoolView> {
     require_keys_eq!(*pool.owner, DBC_PROGRAM, LaunchError::BadPool);
     let data = pool.try_borrow_data()?;
     require!(data.len() >= POOL_MIN_LEN && data[..8] == DBC_POOL_DISC, LaunchError::BadPool);
@@ -965,7 +1012,9 @@ fn check_mint(mint: &UncheckedAccount, token_program: &Pubkey) -> Result<()> {
 }
 
 /// Whether a transfer to `owner`'s associated token account can land: it
-/// doesn't exist yet (it will be created), or it's still `owner`'s and not frozen.
+/// doesn't exist yet (it will be created), or it's still `owner`'s and not
+/// frozen. Only for an account whose address the caller has already checked
+/// (`ata_address`): any other account answers "no" here just by having data.
 fn payable(ata: &UncheckedAccount, owner: &Pubkey) -> Result<bool> {
     if ata.data_is_empty() {
         return Ok(true);
@@ -984,8 +1033,7 @@ fn create_ata<'info>(
     system: &Program<'info, System>,
     ata_program: &UncheckedAccount<'info>,
 ) -> Result<()> {
-    let expected = Pubkey::find_program_address(&[owner.key.as_ref(), token_program.key.as_ref(), mint.key.as_ref()], &ATA_PROGRAM).0;
-    require_keys_eq!(ata.key(), expected, LaunchError::BadTokenAccount);
+    require_keys_eq!(ata.key(), ata_address(owner.key, token_program.key, mint.key), LaunchError::BadTokenAccount);
     invoke(
         &Instruction {
             program_id: ATA_PROGRAM,
@@ -1057,7 +1105,9 @@ pub struct PotParams {
     pub max_creator_bps: u16,
     pub min_duration: i64,
     pub max_duration: i64,
-    /// After the winner's graduation, time for an earlier graduate to replace it.
+    /// The least `settle` waits after the winner's graduation, and how long
+    /// after the deadline a graduate can still be marked. (A request is not
+    /// protected by this wait: `settle` checks every other entry itself.)
     pub grace: i64,
     pub claim_window: i64,
     /// A coin can enter a request only while its quote reserve is at most this.

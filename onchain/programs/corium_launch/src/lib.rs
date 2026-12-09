@@ -1200,4 +1200,8 @@ pub enum LaunchError {
     NothingLocked,
     #[msg("Tokens are still locked")]
     StillLocked,
+    #[msg("Settling a request before deadline + grace takes every other entry and its pool, entries in ascending order")]
+    EntriesMissing,
+    #[msg("Another entered coin graduated before this winner: mark it first")]
+    EarlierGraduate,
 }
