@@ -566,6 +566,11 @@ pub(crate) fn read_u64(data: &[u8], at: usize) -> u64 {
 }
 
 /// A fresh SPL token account at a PDA, owned by `owner`, rent from `payer`. Returns its rent.
+///
+/// Anyone can send lamports to the address beforehand, and `create_account`
+/// refuses an address that holds any. So an address with a balance is topped
+/// up to rent, then allocated and assigned: sending lamports here can never
+/// block the instruction. Whatever was sent leaves when the account closes.
 fn create_token_account<'info>(
     payer: &Signer<'info>,
     account: &UncheckedAccount<'info>,
@@ -576,16 +581,34 @@ fn create_token_account<'info>(
     seeds: &[&[u8]],
 ) -> Result<u64> {
     let rent = Rent::get()?.minimum_balance(TOKEN_ACCOUNT_LEN);
-    system_program::create_account(
-        CpiContext::new_with_signer(
-            system.key(),
-            system_program::CreateAccount { from: payer.to_account_info(), to: account.to_account_info() },
-            &[seeds],
-        ),
-        rent,
-        TOKEN_ACCOUNT_LEN as u64,
-        &TOKEN_PROGRAM,
-    )?;
+    let held = account.lamports();
+    if held == 0 {
+        system_program::create_account(
+            CpiContext::new_with_signer(
+                system.key(),
+                system_program::CreateAccount { from: payer.to_account_info(), to: account.to_account_info() },
+                &[seeds],
+            ),
+            rent,
+            TOKEN_ACCOUNT_LEN as u64,
+            &TOKEN_PROGRAM,
+        )?;
+    } else {
+        if held < rent {
+            system_program::transfer(
+                CpiContext::new(system.key(), Transfer { from: payer.to_account_info(), to: account.to_account_info() }),
+                rent - held,
+            )?;
+        }
+        system_program::allocate(
+            CpiContext::new_with_signer(system.key(), system_program::Allocate { account_to_allocate: account.to_account_info() }, &[seeds]),
+            TOKEN_ACCOUNT_LEN as u64,
+        )?;
+        system_program::assign(
+            CpiContext::new_with_signer(system.key(), system_program::Assign { account_to_assign: account.to_account_info() }, &[seeds]),
+            &TOKEN_PROGRAM,
+        )?;
+    }
     // InitializeAccount3 (tag 18): owner in the data, no rent sysvar.
     invoke(
         &Instruction {
